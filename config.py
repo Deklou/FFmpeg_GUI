@@ -1,5 +1,6 @@
 """Réglages de conversion et presets locaux."""
 import json
+import math
 import os
 import tempfile
 from pathlib import Path
@@ -12,10 +13,28 @@ class ConversionSettings:
     audio: str = 'copy'
     subtitles: str = 'copy'
     container: str = 'mkv'
+    rate_mode: str = 'crf'
+    video_bitrate_kbps: int = 4000
+    target_size_mib: float = 500.0
 
     def validate(self):
         if self.codec not in {'libx264', 'libx265'}:
             raise ValueError('Codec vidéo non reconnu.')
+        if self.rate_mode not in {'crf', 'bitrate', 'size'}:
+            raise ValueError('Mode de contrôle vidéo non reconnu.')
+        if self.rate_mode == 'bitrate' and not (
+            isinstance(self.video_bitrate_kbps, int)
+            and not isinstance(self.video_bitrate_kbps, bool)
+            and 1 <= self.video_bitrate_kbps <= 1_000_000
+        ):
+            raise ValueError('Le bitrate vidéo doit être compris entre 1 et 1 000 000 kb/s.')
+        if self.rate_mode == 'size' and not (
+            isinstance(self.target_size_mib, (int, float))
+            and not isinstance(self.target_size_mib, bool)
+            and math.isfinite(self.target_size_mib)
+            and 0.1 <= self.target_size_mib <= 1_000_000
+        ):
+            raise ValueError('La taille cible doit être comprise entre 0,1 et 1 000 000 Mo.')
         if not 0 <= self.crf <= 51:
             raise ValueError('Le CRF doit être compris entre 0 et 51.')
         if self.speed not in {'ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium', 'slow', 'slower', 'veryslow'}:
@@ -40,15 +59,42 @@ class ConversionSettings:
         settings.validate()
         return settings
 
-def build_command(ffmpeg_path, source, target, settings):
-    """Liste d'arguments prête pour subprocess, sans exécuter de commande shell."""
+def build_command(ffmpeg_path, source, target, settings, *,
+                  video_bitrate_kbps=None, pass_number=None):
+    """Liste d'arguments prête pour subprocess, sans exécuter de commande shell.
+
+    Le mode taille utilise un répertoire de travail privé par vidéo contenant
+    les statistiques des deux passes (nom relatif, compatible avec Windows).
+    """
     settings.validate()
+    if settings.rate_mode == 'size':
+        if pass_number not in (1, 2) or not isinstance(video_bitrate_kbps, int) or video_bitrate_kbps < 1:
+            raise ValueError('Le mode taille nécessite un bitrate calculé et deux passes.')
+    elif pass_number is not None or video_bitrate_kbps is not None:
+        raise ValueError('Les paramètres de passe sont réservés au mode taille.')
+
+    analysis_pass = pass_number == 1
     command = [str(ffmpeg_path), '-hide_banner', '-nostdin', '-nostats', '-y', '-i', str(source), '-map', '0:v']
-    if settings.audio != 'none':
+    if not analysis_pass and settings.audio != 'none':
         command.extend(['-map', '0:a?'])
-    if settings.subtitles == 'copy':
+    if not analysis_pass and settings.subtitles == 'copy':
         command.extend(['-map', '0:s?'])
-    command.extend(['-c:v', settings.codec, '-crf', str(settings.crf), '-preset', settings.speed])
+    command.extend(['-c:v', settings.codec])
+    if settings.rate_mode == 'crf':
+        command.extend(['-crf', str(settings.crf)])
+    else:
+        bitrate = video_bitrate_kbps if settings.rate_mode == 'size' else settings.video_bitrate_kbps
+        command.extend(['-b:v', f'{bitrate}k'])
+    command.extend(['-preset', settings.speed])
+    if pass_number is not None:
+        if settings.codec == 'libx265':
+            # FFmpeg -pass seul ne déclenche pas toujours les passes x265.
+            command.extend(['-x265-params', f'pass={pass_number}:stats=ffmpeg-pass'])
+        else:
+            command.extend(['-pass', str(pass_number), '-passlogfile', 'ffmpeg-pass'])
+    if analysis_pass:
+        command.extend(['-an', '-sn', '-progress', 'pipe:1', '-f', 'null', '-'])
+        return command
     if settings.audio == 'copy':
         command.extend(['-c:a', 'copy'])
     elif settings.audio == 'aac':

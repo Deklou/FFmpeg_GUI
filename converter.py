@@ -2,6 +2,7 @@
 import os
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -10,6 +11,7 @@ from PySide6.QtCore import QThread, Signal, QObject
 from config import ConversionSettings, build_command
 from file_utils import publish_without_overwrite
 from metrics import parse_speed, parse_out_time, estimate_remaining
+from target_size import locate_ffprobe, probe_size_target
 
 def locate_ffmpeg():
     """Détecte FFmpeg fourni à côté de l'application ou installé via PATH.
@@ -27,9 +29,7 @@ def locate_ffmpeg():
 
 def probe_duration(ffmpeg_path, source):
     """Durée en secondes ; None lorsque ffprobe n'est pas accessible."""
-    ffmpeg = Path(ffmpeg_path)
-    probe = ffmpeg.with_name('ffprobe.exe' if os.name == 'nt' else 'ffprobe')
-    candidate = str(probe) if probe.is_file() else shutil.which('ffprobe') or ''
+    candidate = locate_ffprobe(ffmpeg_path)
     if not candidate:
         return None
     try:
@@ -71,6 +71,90 @@ class ConversionWorker(QThread):
                 process.terminate()
             except OSError:
                 pass
+
+    def _encode_pass(self, command, index, durations, started_at,
+                     pass_index=0, pass_count=1, cwd=None):
+        """Exécute une passe, avec progression cumulée et annulation."""
+        if self.cancel_event.is_set():
+            raise InterruptedError('Conversion annulée.')
+        recent_errors = []
+        process = subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, bufsize=1, errors='replace', cwd=cwd,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        with self._process_lock:
+            self._process = process
+
+        def read_errors():
+            for line in process.stderr:
+                recent_errors.append(line.rstrip())
+                if len(recent_errors) > 25:
+                    del recent_errors[0]
+
+        stderr_reader = threading.Thread(target=read_errors, daemon=True)
+        try:
+            stderr_reader.start()
+            if self.cancel_event.is_set() and process.poll() is None:
+                process.terminate()
+            progress_block = {}
+            duration = durations.get(index)
+            last_percent = pass_index * 100 // pass_count
+            for raw_line in process.stdout:
+                if self.cancel_event.is_set():
+                    break
+                key, separator, value = raw_line.strip().partition('=')
+                if not separator:
+                    continue
+                progress_block[key] = value
+                if key != 'progress':
+                    continue
+                encoded_seconds = parse_out_time(progress_block)
+                speed = parse_speed(progress_block.get('speed'))
+                elapsed = time.monotonic() - started_at
+                remaining = estimate_remaining(duration, encoded_seconds, speed)
+                if remaining is not None:
+                    # La vitesse de la passe suivante n'est qu'une estimation.
+                    remaining += (pass_count - pass_index - 1) * duration / speed
+                pending = [durations.get(i) for i in range(index + 1, len(self.sources))]
+                if remaining is not None and all(p is not None for p in pending):
+                    batch_remaining = remaining + sum(pending) * pass_count / speed
+                else:
+                    batch_remaining = None
+                if duration and encoded_seconds is not None:
+                    fraction = min(1.0, max(0.0, encoded_seconds / duration))
+                    percent = min((pass_index + 1) * 100 // pass_count - 1,
+                                  int((pass_index + fraction) / pass_count * 100))
+                    last_percent = max(last_percent, percent)
+                    self.progress_changed.emit(index, last_percent)
+                self.timing_updated.emit(
+                    index, elapsed, remaining if remaining is not None else -1.0,
+                    speed if speed is not None else -1.0,
+                    batch_remaining if batch_remaining is not None else -1.0,
+                )
+                progress_block.clear()
+            if self.cancel_event.is_set() and process.poll() is None:
+                process.terminate()
+            exit_code = process.wait()
+            stderr_reader.join(timeout=2)
+            if self.cancel_event.is_set():
+                raise InterruptedError('Conversion annulée.')
+            if exit_code != 0:
+                raise ValueError(' | '.join(recent_errors[-4:]) or 'FFmpeg a échoué')
+        finally:
+            if process.poll() is None:
+                try:
+                    process.terminate()
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            if stderr_reader.is_alive():
+                stderr_reader.join(timeout=2)
+            process.stdout.close()
+            process.stderr.close()
+            with self._process_lock:
+                self._process = None
 
     def run(self):
         done, skipped, failed = (0, 0, 0)
@@ -116,66 +200,44 @@ class ConversionWorker(QThread):
                 self.state_changed.emit(index, 'Erreur')
                 errors.append(f'{source.name} : création du dossier impossible ({exc})')
                 continue
-            self.state_changed.emit(index, 'Conversion en cours')
+            size_mode = self.settings.rate_mode == 'size'
+            self.state_changed.emit(index, 'Analyse taille cible' if size_mode else 'Conversion en cours')
             self.progress_changed.emit(index, 0)
-            duration = durations.get(index)
             temporary = target.parent / f'.{target.stem}.{uuid.uuid4().hex}.part.{self.settings.container}'
-            command = build_command(self.ffmpeg_path, source, temporary, self.settings)
-            recent_errors = []
-            process = None
-            stderr_reader = None
-            started_at = None
+            started_at = time.monotonic()
+            self.timing_started.emit(index)
+            pass_directory = None
             try:
-                process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1, errors='replace', creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-                with self._process_lock:
-                    self._process = process
-                started_at = time.monotonic()
-                self.timing_started.emit(index)
-
-                def read_errors():
-                    for line in process.stderr:
-                        recent_errors.append(line.rstrip())
-                        if len(recent_errors) > 25:
-                            del recent_errors[0]
-                stderr_reader = threading.Thread(target=read_errors, daemon=True)
-                stderr_reader.start()
-                progress_block = {}
-                for raw_line in process.stdout:
-                    if self.cancel_event.is_set():
-                        break
-                    key, separator, value = raw_line.strip().partition('=')
-                    if not separator:
-                        continue
-                    progress_block[key] = value
-                    if key != 'progress':
-                        continue
-                    encoded_seconds = parse_out_time(progress_block)
-                    speed = parse_speed(progress_block.get('speed'))
-                    elapsed = time.monotonic() - started_at
-                    remaining = estimate_remaining(duration, encoded_seconds, speed)
-                    pending = [durations.get(i) for i in range(index + 1, len(self.sources))]
-                    if remaining is not None and all((p is not None for p in pending)):
-                        batch_remaining = remaining + sum(pending) / speed
-                    else:
-                        batch_remaining = None
-                    if duration and encoded_seconds is not None:
-                        percent = min(99, max(0, int(encoded_seconds / duration * 100)))
-                        self.progress_changed.emit(index, percent)
-                    self.timing_updated.emit(index, elapsed, remaining if remaining is not None else -1.0, speed if speed is not None else -1.0, batch_remaining if batch_remaining is not None else -1.0)
-                    progress_block.clear()
-                if self.cancel_event.is_set() and process.poll() is None:
-                    process.terminate()
-                exit_code = process.wait()
-                if stderr_reader:
-                    stderr_reader.join(timeout=2)
+                if size_mode:
+                    duration, bitrate = probe_size_target(
+                        self.ffmpeg_path, source, self.settings, self.cancel_event,
+                    )
+                    durations[index] = duration
+                    # Les fichiers stats x264/x265 sont isolés et nettoyés,
+                    # même avec plusieurs conversions en parallèle.
+                    pass_directory = tempfile.TemporaryDirectory(prefix='ffmpeg-gui-pass-')
+                    executable = shutil.which(self.ffmpeg_path) or self.ffmpeg_path
+                    executable = str(Path(executable).resolve())
+                    for pass_index in range(2):
+                        if self.cancel_event.is_set():
+                            raise InterruptedError('Conversion annulée.')
+                        self.state_changed.emit(index, f'Passe {pass_index + 1}/2')
+                        command = build_command(
+                            executable, source.resolve(), temporary.resolve(), self.settings,
+                            video_bitrate_kbps=bitrate, pass_number=pass_index + 1,
+                        )
+                        self._encode_pass(
+                            command, index, durations, started_at, pass_index, 2,
+                            cwd=pass_directory.name,
+                        )
+                        if pass_index == 0:
+                            self.progress_changed.emit(index, 50)
+                else:
+                    command = build_command(self.ffmpeg_path, source, temporary, self.settings)
+                    self._encode_pass(command, index, durations, started_at)
                 if self.cancel_event.is_set():
-                    self.state_changed.emit(index, 'Annulé')
-                    break
-                if exit_code != 0:
-                    failed += 1
-                    self.state_changed.emit(index, 'Erreur')
-                    errors.append(f"{source.name} : {' | '.join(recent_errors[-4:]) or 'FFmpeg a échoué'}")
-                elif target.exists():
+                    raise InterruptedError('Conversion annulée.')
+                if target.exists():
                     skipped += 1
                     try:
                         self.output_measured.emit(index, target.stat().st_size, 'Déjà converti')
@@ -199,23 +261,21 @@ class ConversionWorker(QThread):
                     except OSError:
                         pass
                     self.progress_changed.emit(index, 100)
+            except InterruptedError:
+                self.state_changed.emit(index, 'Annulé')
+                break
             except (OSError, ValueError) as exc:
                 failed += 1
                 self.state_changed.emit(index, 'Erreur')
                 errors.append(f'{source.name} : {exc}')
             finally:
-                if started_at is not None:
-                    self.timing_finished.emit(index, time.monotonic() - started_at)
+                self.timing_finished.emit(index, time.monotonic() - started_at)
                 durations[index] = 0.0
-                if process and process.poll() is None:
+                if pass_directory is not None:
                     try:
-                        process.terminate()
-                        process.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
-                with self._process_lock:
-                    self._process = None
+                        pass_directory.cleanup()
+                    except OSError:
+                        pass
                 try:
                     temporary.unlink(missing_ok=True)
                 except OSError:

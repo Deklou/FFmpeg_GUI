@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from PySide6.QtCore import Qt, QSettings, QTimer, QEvent
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QComboBox, QCheckBox, QSpinBox, QInputDialog,
+    QApplication, QFileDialog, QComboBox, QCheckBox, QSpinBox, QDoubleSpinBox, QStackedWidget, QInputDialog,
     QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QMainWindow,
     QLineEdit, QProgressBar, QMessageBox, QPushButton, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget, QFrame, QScrollArea, QSizePolicy,
@@ -127,16 +127,37 @@ class _BaseUI(QMainWindow):
         self.codec_combo = QComboBox()
         self.codec_combo.addItem('H.265 / HEVC', 'libx265')
         self.codec_combo.addItem('H.264 / AVC', 'libx264')
+        self.rate_mode_combo = QComboBox()
+        self.rate_mode_combo.addItem('Qualité constante (CRF)', 'crf')
+        self.rate_mode_combo.addItem('Bitrate vidéo cible', 'bitrate')
+        self.rate_mode_combo.addItem('Taille de fichier cible', 'size')
         self.crf_spin = QSpinBox()
         self.crf_spin.setRange(0, 51)
         self.crf_spin.setValue(28)
         self.crf_spin.setToolTip('Plus bas : qualité supérieure et fichiers plus volumineux.')
+        self.video_bitrate_spin = QSpinBox()
+        self.video_bitrate_spin.setRange(1, 1_000_000)
+        self.video_bitrate_spin.setSingleStep(100)
+        self.video_bitrate_spin.setValue(4000)
+        self.video_bitrate_spin.setSuffix(' kb/s')
+        self.video_bitrate_spin.setToolTip('Bitrate vidéo moyen par piste, hors audio ; la valeur réelle peut varier.')
+        self.target_size_spin = QDoubleSpinBox()
+        self.target_size_spin.setDecimals(1)
+        self.target_size_spin.setRange(0.1, 1_000_000)
+        self.target_size_spin.setValue(500.0)
+        self.target_size_spin.setSuffix(' Mo')
+        self.target_size_spin.setToolTip('Taille totale approximative par fichier (1 Mo = 1 048 576 octets). Encodage en deux passes.')
+        self.rate_value_stack = QStackedWidget()
+        for control in (self.crf_spin, self.video_bitrate_spin, self.target_size_spin):
+            self.rate_value_stack.addWidget(control)
+        self.rate_mode_combo.currentIndexChanged.connect(self.rate_value_stack.setCurrentIndex)
         self.speed_combo = QComboBox()
         for speed in ('ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium', 'slow', 'slower', 'veryslow'):
             self.speed_combo.addItem(speed, speed)
         self.speed_combo.setCurrentIndex(self.speed_combo.findData('medium'))
         video_layout.addRow('Codec :', self.codec_combo)
-        video_layout.addRow('CRF :', self.crf_spin)
+        video_layout.addRow('Mode :', self.rate_mode_combo)
+        video_layout.addRow('Valeur :', self.rate_value_stack)
         video_layout.addRow('Vitesse :', self.speed_combo)
         tracks_group = QGroupBox('Pistes et format')
         tracks_layout = QFormLayout(tracks_group)
@@ -239,7 +260,10 @@ class _BaseUI(QMainWindow):
         self.save_preset_button.clicked.connect(self.save_preset)
         self.delete_preset_button.clicked.connect(self.delete_preset)
         self.codec_combo.currentIndexChanged.connect(self.on_options_changed)
+        self.rate_mode_combo.currentIndexChanged.connect(self.on_options_changed)
         self.crf_spin.valueChanged.connect(self.on_options_changed)
+        self.video_bitrate_spin.valueChanged.connect(self.on_options_changed)
+        self.target_size_spin.valueChanged.connect(self.on_options_changed)
         self.speed_combo.currentIndexChanged.connect(self.on_options_changed)
         self.audio_combo.currentIndexChanged.connect(self.on_options_changed)
         self.subtitle_combo.currentIndexChanged.connect(self.on_options_changed)
@@ -248,7 +272,14 @@ class _BaseUI(QMainWindow):
         self.update_preset_actions()
 
     def current_conversion_settings(self):
-        return ConversionSettings(codec=self.codec_combo.currentData(), crf=self.crf_spin.value(), speed=self.speed_combo.currentData(), audio=self.audio_combo.currentData(), subtitles=self.subtitle_combo.currentData(), container=self.container_combo.currentData())
+        return ConversionSettings(
+            codec=self.codec_combo.currentData(), crf=self.crf_spin.value(),
+            speed=self.speed_combo.currentData(), audio=self.audio_combo.currentData(),
+            subtitles=self.subtitle_combo.currentData(), container=self.container_combo.currentData(),
+            rate_mode=self.rate_mode_combo.currentData(),
+            video_bitrate_kbps=self.video_bitrate_spin.value(),
+            target_size_mib=self.target_size_spin.value(),
+        )
 
     @staticmethod
     def choose_combo(combo, data):
@@ -260,7 +291,10 @@ class _BaseUI(QMainWindow):
         self.applying_preset = True
         try:
             self.choose_combo(self.codec_combo, settings.codec)
+            self.choose_combo(self.rate_mode_combo, settings.rate_mode)
             self.crf_spin.setValue(settings.crf)
+            self.video_bitrate_spin.setValue(settings.video_bitrate_kbps)
+            self.target_size_spin.setValue(settings.target_size_mib)
             self.choose_combo(self.speed_combo, settings.speed)
             self.choose_combo(self.audio_combo, settings.audio)
             self.choose_combo(self.subtitle_combo, settings.subtitles)
@@ -308,7 +342,15 @@ class _BaseUI(QMainWindow):
 
     def update_options_label(self):
         settings = self.current_conversion_settings()
-        message = f'Sortie : {settings.container.upper()}  |  Vidéo : {settings.codec} / CRF {settings.crf} / {settings.speed}  |  Audio : {settings.audio}  |  Sous-titres : {settings.subtitles}'
+        if settings.rate_mode == 'bitrate':
+            rate = f'{settings.video_bitrate_kbps} kb/s vidéo (moyen)'
+        elif settings.rate_mode == 'size':
+            rate = f'{settings.target_size_mib:g} Mo/fichier (cible, 2 passes)'
+        else:
+            rate = f'CRF {settings.crf}'
+        message = f'Sortie : {settings.container.upper()}  |  Vidéo : {settings.codec} / {rate} / {settings.speed}  |  Audio : {settings.audio}  |  Sous-titres : {settings.subtitles}'
+        if settings.rate_mode == 'size':
+            message += '\nTaille approximative, audio et sous-titres inclus. ffprobe requis ; encodage en deux passes.'
         if settings.container == 'mp4' and settings.audio == 'copy':
             message += '\nAttention : certaines pistes audio copiées ne sont pas compatibles MP4. AAC est plus sûr.'
         if settings.container == 'mp4' and settings.subtitles == 'copy':
@@ -502,7 +544,7 @@ class _BaseUI(QMainWindow):
         self.ffmpeg_edit.setEnabled(not self.is_converting())
         self.ffmpeg_browse.setEnabled(not self.is_converting())
         self.start_button.setEnabled(count > 0 and (not self.is_converting()))
-        for control in (self.codec_combo, self.crf_spin, self.speed_combo, self.audio_combo, self.subtitle_combo, self.container_combo):
+        for control in (self.codec_combo, self.rate_mode_combo, self.rate_value_stack, self.speed_combo, self.audio_combo, self.subtitle_combo, self.container_combo):
             control.setEnabled(not self.is_converting())
         self.update_preset_actions()
 
