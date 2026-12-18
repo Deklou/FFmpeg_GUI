@@ -166,8 +166,12 @@ def publish_without_overwrite(temporary, target):
         if exc.errno not in {errno.EPERM, errno.EACCES, errno.ENOSYS,
                              errno.EXDEV, errno.EOPNOTSUPP, errno.ENOTSUP}:
             raise
+        created_identity = None
         try:
             with target.open('xb') as destination:
+                info = os.fstat(destination.fileno())
+                if info.st_ino:
+                    created_identity = (info.st_dev, info.st_ino)
                 with temporary.open('rb') as source:
                     shutil.copyfileobj(source, destination, length=1024 * 1024)
                 destination.flush()
@@ -175,7 +179,149 @@ def publish_without_overwrite(temporary, target):
         except FileExistsError:
             return False
         except OSError:
-            target.unlink(missing_ok=True)
+            # Ne jamais supprimer une destination qui n'a pas été créée par
+            # cet appel ou qui a été remplacée entre-temps.
+            if created_identity is not None:
+                try:
+                    info = target.lstat()
+                    if (info.st_dev, info.st_ino) == created_identity:
+                        target.unlink()
+                except OSError:
+                    pass
             raise
     temporary.unlink()
+    return True
+
+
+def destination_identity(path):
+    """Identité physique du chemin, y compris les dossiers symboliques."""
+    try:
+        return path_identity(Path(path).resolve())
+    except (OSError, RuntimeError):
+        return path_identity(path)
+
+
+def source_identities(sources):
+    """Index des chemins et des objets source pour protéger tout le lot."""
+    paths, files = set(), set()
+    for source in sources:
+        paths.update((path_identity(source), destination_identity(source)))
+        try:
+            info = Path(source).stat()
+        except OSError:
+            continue
+        if info.st_ino:
+            files.add((info.st_dev, info.st_ino))
+    return paths, files
+
+
+def _matches_source(target, identities):
+    paths, files = identities
+    if path_identity(target) in paths or destination_identity(target) in paths:
+        return True
+    try:
+        info = Path(target).stat()
+    except OSError:
+        return False
+    return (info.st_dev, info.st_ino) in files
+
+
+def destination_is_source(target, sources):
+    """Ne jamais autoriser une sortie qui désigne un fichier source."""
+    return _matches_source(target, source_identities(sources))
+
+
+def replacement_signature(path):
+    """Autorise uniquement un fichier normal, et identifie sa version.
+
+    Ne suit pas les liens symboliques. Un fichier inaccessible ou un système
+    sans identité fiable ne peut pas faire l'objet d'un remplacement autorisé.
+    """
+    import stat
+    try:
+        info = Path(path).lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or not info.st_ino:
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def next_output_name(base, reserved):
+    """Choisit le premier suffixe libre (2), (3)... sans toucher au disque."""
+    base = Path(base)
+    number = 2
+    while True:
+        candidate = base.with_name(f'{base.stem} ({number}){base.suffix}')
+        if (not os.path.lexists(candidate) and path_identity(candidate) not in reserved
+                and destination_identity(candidate) not in reserved):
+            return candidate
+        number += 1
+
+
+def resolve_output_conflicts(targets, canonical_targets, sources, ask):
+    """Planifie le lot avant tout encodage, sans créer ni supprimer de fichier.
+
+    ask(target, alternative, can_replace) -> (action, apply_all).
+    Retourne (destinations, signatures de remplacement, indices ignorés), ou
+    None en cas d'annulation. Le choix global est local à cet appel.
+    """
+    targets = [Path(target) for target in targets]
+    canonical_targets = [Path(target) for target in canonical_targets]
+    sources = list(sources)
+    if not len(targets) == len(canonical_targets) == len(sources):
+        raise ValueError('Les sources et destinations doivent correspondre.')
+    reserved = {key for path in [*targets, *canonical_targets, *sources]
+                for key in (path_identity(path), destination_identity(path))}
+    if len({destination_identity(p) for p in targets}) != len(targets):
+        raise ValueError('Plusieurs destinations correspondent au même fichier.')
+    identities = source_identities(sources)
+    if any(_matches_source(target, identities) for target in targets):
+        raise ValueError('Une destination correspond à une vidéo source du lot. Choisis un autre dossier de sortie.')
+    replacements = {}
+    ignored = set()
+    default_action = None
+    for index, target in enumerate(targets):
+        if not os.path.lexists(target):
+            continue
+        signature = replacement_signature(target)
+        alternative = next_output_name(canonical_targets[index], reserved)
+        if default_action is None or (default_action == 'replace' and signature is None):
+            action, apply_all = ask(target, alternative, signature is not None)
+        else:
+            action, apply_all = default_action, False
+        if action == 'cancel':
+            return None
+        if action == 'replace':
+            if signature is None:
+                raise ValueError(f'Impossible de remplacer en sécurité : {target}')
+            replacements[index] = signature
+        elif action == 'rename':
+            # Vérifier de nouveau, notamment après le temps passé dans le dialogue.
+            alternative = next_output_name(canonical_targets[index], reserved)
+            targets[index] = alternative
+            reserved.update((path_identity(alternative), destination_identity(alternative)))
+        elif action == 'skip':
+            ignored.add(index)
+        else:
+            raise ValueError('Choix de sortie non reconnu.')
+        if apply_all:
+            default_action = action
+    return targets, replacements, ignored
+
+
+def publish_conversion(temporary, target, expected_signature=None, sources=()):
+    """Publie après réussite, sans écrasement implicite.
+
+    Le remplacement utilise le fichier temporaire du même dossier : l'ancien
+    reste intact jusqu'au renommage final. Si la sortie a changé depuis
+    l'autorisation, le remplacement est refusé.
+    """
+    if destination_is_source(target, sources):
+        raise ValueError('La destination correspond à un fichier source.')
+    if expected_signature is None:
+        return publish_without_overwrite(temporary, target)
+    if replacement_signature(target) != expected_signature:
+        raise ValueError('La sortie à remplacer a été modifiée ou supprimée depuis la confirmation.')
+    os.replace(temporary, target)
     return True

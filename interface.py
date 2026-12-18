@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from PySide6.QtCore import Qt, QSettings, QTimer, QEvent
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QComboBox, QCheckBox, QSpinBox, QInputDialog,
+    QApplication, QFileDialog, QComboBox, QCheckBox, QSpinBox, QDoubleSpinBox, QStackedWidget, QInputDialog,
     QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QMainWindow,
     QLineEdit, QProgressBar, QMessageBox, QPushButton, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget, QFrame, QScrollArea, QSizePolicy,
@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
 from converter import ConversionWorker, ParallelBatchController, locate_ffmpeg
 from config import ConversionSettings, PresetStore, BUILTIN_PRESETS, default_preset_path
 from metrics import format_bytes, reduction_percentage, calculate_summary, format_duration, format_reduction
-from file_utils import VIDEO_EXTENSIONS, discover_videos, plan_destinations, path_identity, classify_paths, file_signature, renamed_candidate, output_change_requires_rescan
+from file_utils import VIDEO_EXTENSIONS, discover_videos, plan_destinations, path_identity, classify_paths, file_signature, renamed_candidate, output_change_requires_rescan, resolve_output_conflicts, destination_identity
 class _BaseUI(QMainWindow):
     """Conversion par lot avec presets vidéo et contrôles de compatibilité."""
 
@@ -127,16 +127,37 @@ class _BaseUI(QMainWindow):
         self.codec_combo = QComboBox()
         self.codec_combo.addItem('H.265 / HEVC', 'libx265')
         self.codec_combo.addItem('H.264 / AVC', 'libx264')
+        self.rate_mode_combo = QComboBox()
+        self.rate_mode_combo.addItem('Qualité constante (CRF)', 'crf')
+        self.rate_mode_combo.addItem('Bitrate vidéo cible', 'bitrate')
+        self.rate_mode_combo.addItem('Taille de fichier cible', 'size')
         self.crf_spin = QSpinBox()
         self.crf_spin.setRange(0, 51)
         self.crf_spin.setValue(28)
         self.crf_spin.setToolTip('Plus bas : qualité supérieure et fichiers plus volumineux.')
+        self.video_bitrate_spin = QSpinBox()
+        self.video_bitrate_spin.setRange(1, 1_000_000)
+        self.video_bitrate_spin.setSingleStep(100)
+        self.video_bitrate_spin.setValue(4000)
+        self.video_bitrate_spin.setSuffix(' kb/s')
+        self.video_bitrate_spin.setToolTip('Bitrate vidéo moyen par piste, hors audio ; la valeur réelle peut varier.')
+        self.target_size_spin = QDoubleSpinBox()
+        self.target_size_spin.setDecimals(1)
+        self.target_size_spin.setRange(0.1, 1_000_000)
+        self.target_size_spin.setValue(500.0)
+        self.target_size_spin.setSuffix(' Mo')
+        self.target_size_spin.setToolTip('Taille totale approximative par fichier (1 Mo = 1 048 576 octets). Encodage en deux passes.')
+        self.rate_value_stack = QStackedWidget()
+        for control in (self.crf_spin, self.video_bitrate_spin, self.target_size_spin):
+            self.rate_value_stack.addWidget(control)
+        self.rate_mode_combo.currentIndexChanged.connect(self.rate_value_stack.setCurrentIndex)
         self.speed_combo = QComboBox()
         for speed in ('ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium', 'slow', 'slower', 'veryslow'):
             self.speed_combo.addItem(speed, speed)
         self.speed_combo.setCurrentIndex(self.speed_combo.findData('medium'))
         video_layout.addRow('Codec :', self.codec_combo)
-        video_layout.addRow('CRF :', self.crf_spin)
+        video_layout.addRow('Mode :', self.rate_mode_combo)
+        video_layout.addRow('Valeur :', self.rate_value_stack)
         video_layout.addRow('Vitesse :', self.speed_combo)
         tracks_group = QGroupBox('Pistes et format')
         tracks_layout = QFormLayout(tracks_group)
@@ -239,7 +260,10 @@ class _BaseUI(QMainWindow):
         self.save_preset_button.clicked.connect(self.save_preset)
         self.delete_preset_button.clicked.connect(self.delete_preset)
         self.codec_combo.currentIndexChanged.connect(self.on_options_changed)
+        self.rate_mode_combo.currentIndexChanged.connect(self.on_options_changed)
         self.crf_spin.valueChanged.connect(self.on_options_changed)
+        self.video_bitrate_spin.valueChanged.connect(self.on_options_changed)
+        self.target_size_spin.valueChanged.connect(self.on_options_changed)
         self.speed_combo.currentIndexChanged.connect(self.on_options_changed)
         self.audio_combo.currentIndexChanged.connect(self.on_options_changed)
         self.subtitle_combo.currentIndexChanged.connect(self.on_options_changed)
@@ -248,7 +272,14 @@ class _BaseUI(QMainWindow):
         self.update_preset_actions()
 
     def current_conversion_settings(self):
-        return ConversionSettings(codec=self.codec_combo.currentData(), crf=self.crf_spin.value(), speed=self.speed_combo.currentData(), audio=self.audio_combo.currentData(), subtitles=self.subtitle_combo.currentData(), container=self.container_combo.currentData())
+        return ConversionSettings(
+            codec=self.codec_combo.currentData(), crf=self.crf_spin.value(),
+            speed=self.speed_combo.currentData(), audio=self.audio_combo.currentData(),
+            subtitles=self.subtitle_combo.currentData(), container=self.container_combo.currentData(),
+            rate_mode=self.rate_mode_combo.currentData(),
+            video_bitrate_kbps=self.video_bitrate_spin.value(),
+            target_size_mib=self.target_size_spin.value(),
+        )
 
     @staticmethod
     def choose_combo(combo, data):
@@ -260,7 +291,10 @@ class _BaseUI(QMainWindow):
         self.applying_preset = True
         try:
             self.choose_combo(self.codec_combo, settings.codec)
+            self.choose_combo(self.rate_mode_combo, settings.rate_mode)
             self.crf_spin.setValue(settings.crf)
+            self.video_bitrate_spin.setValue(settings.video_bitrate_kbps)
+            self.target_size_spin.setValue(settings.target_size_mib)
             self.choose_combo(self.speed_combo, settings.speed)
             self.choose_combo(self.audio_combo, settings.audio)
             self.choose_combo(self.subtitle_combo, settings.subtitles)
@@ -308,7 +342,15 @@ class _BaseUI(QMainWindow):
 
     def update_options_label(self):
         settings = self.current_conversion_settings()
-        message = f'Sortie : {settings.container.upper()}  |  Vidéo : {settings.codec} / CRF {settings.crf} / {settings.speed}  |  Audio : {settings.audio}  |  Sous-titres : {settings.subtitles}'
+        if settings.rate_mode == 'bitrate':
+            rate = f'{settings.video_bitrate_kbps} kb/s vidéo (moyen)'
+        elif settings.rate_mode == 'size':
+            rate = f'{settings.target_size_mib:g} Mo/fichier (cible, 2 passes)'
+        else:
+            rate = f'CRF {settings.crf}'
+        message = f'Sortie : {settings.container.upper()}  |  Vidéo : {settings.codec} / {rate} / {settings.speed}  |  Audio : {settings.audio}  |  Sous-titres : {settings.subtitles}'
+        if settings.rate_mode == 'size':
+            message += '\nTaille approximative, audio et sous-titres inclus. ffprobe requis ; encodage en deux passes.'
         if settings.container == 'mp4' and settings.audio == 'copy':
             message += '\nAttention : certaines pistes audio copiées ne sont pas compatibles MP4. AAC est plus sûr.'
         if settings.container == 'mp4' and settings.subtitles == 'copy':
@@ -502,7 +544,7 @@ class _BaseUI(QMainWindow):
         self.ffmpeg_edit.setEnabled(not self.is_converting())
         self.ffmpeg_browse.setEnabled(not self.is_converting())
         self.start_button.setEnabled(count > 0 and (not self.is_converting()))
-        for control in (self.codec_combo, self.crf_spin, self.speed_combo, self.audio_combo, self.subtitle_combo, self.container_combo):
+        for control in (self.codec_combo, self.rate_mode_combo, self.rate_value_stack, self.speed_combo, self.audio_combo, self.subtitle_combo, self.container_combo):
             control.setEnabled(not self.is_converting())
         self.update_preset_actions()
 
@@ -636,7 +678,7 @@ class _BaseUI(QMainWindow):
         self.table.item(index, 4).setText(format_bytes(output_bytes))
         reduction = reduction_percentage(source_bytes, output_bytes)
         self.table.item(index, 5).setText(format_reduction(reduction))
-        self.table.item(index, 4).setToolTip('Fichier déjà présent (son encodage peut différer des réglages actuels).' if status == 'Déjà converti' else 'Fichier converti avec succès.')
+        self.table.item(index, 4).setToolTip('Fichier déjà présent (son encodage peut différer des réglages actuels).' if status in ('Déjà converti', 'Ignoré') else 'Fichier converti avec succès.')
         self.update_size_summary()
 
     def reset_output_stats(self):
@@ -671,8 +713,11 @@ class _BaseUI(QMainWindow):
         self.cancel_button.setEnabled(False)
         self.start_button.setEnabled(False)
         self.statusBar().showMessage('Lot annulé' if cancelled else 'Lot terminé')
-        message = f'Converties : {done}\nDéjà présentes : {skipped}\nErreurs : {failed}'
+        message = f'Converties : {done}\nIgnorées / déjà présentes : {skipped}\nErreurs : {failed}'
         if cancelled:
+            for row in range(self.table.rowCount()):
+                if self.table.item(row, 6).text() == 'En attente':
+                    self.table.item(row, 6).setText('Annulé')
             message += '\nConversion annulée.'
         if errors:
             message += '\n\n' + '\n'.join(errors[:5])
@@ -705,6 +750,8 @@ class _SourceUI(_BaseUI):
         self.generated_targets = set()
         self._syncing = False
         self._destinations = ()
+        self._canonical_destinations = ()
+        self._destination_overrides = {}
         super().__init__()
         self.setWindowTitle('FFmpeg GUI — V0.7')
         self.table.setColumnCount(12)
@@ -833,18 +880,110 @@ class _SourceUI(_BaseUI):
             targets = ()
         else:
             targets = tuple(plan_destinations(self.video_paths, self.source_roots, self.output_dir, self.container_combo.currentData(), preserve_tree=self.preserve_tree_check.isChecked()))
-        if targets != self._destinations:
-            # Pas de reset global : le contrôleur final recalcule les données
-            # ligne par ligne selon la destination et l'existence réelle.
-            self._destinations = targets
+        self._set_planned_destinations(targets)
+
+    def _set_planned_destinations(self, targets):
+        """Conserver les noms choisis, sans réutiliser un nom réservé au lot."""
+        self._canonical_destinations = tuple(targets)
+        canonical_keys = {destination_identity(target) for target in targets}
+        used = set(canonical_keys)
+        overrides = {}
+        actual = []
+        for source, target in zip(self.video_paths, targets):
+            key = path_identity(source)
+            saved = self._destination_overrides.get(key)
+            if saved is not None and saved[0] == path_identity(target):
+                renamed = saved[1]
+                identity = destination_identity(renamed)
+                if identity not in used:
+                    target = renamed
+                    used.add(identity)
+                    overrides[key] = saved
+            actual.append(target)
+        self._destination_overrides = overrides
+        self._destinations = tuple(actual)
         for row in range(self.table.rowCount()):
-            target = str(targets[row]) if row < len(targets) else '—'
+            target = str(actual[row]) if row < len(actual) else '—'
             item = self.table.item(row, 11)
             if item is None:
                 item = QTableWidgetItem()
                 self.table.setItem(row, 11, item)
             item.setText(target)
             item.setToolTip(target)
+
+    def _ask_output_conflict(self, target, alternative, can_replace):
+        box = QMessageBox(self)
+        box.setWindowTitle('Fichier de sortie existant')
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(f'Cette destination existe déjà :\n{target}')
+        detail = f'Renommer : créer {alternative.name} et conserver les deux fichiers.'
+        if can_replace:
+            detail += '\nRemplacer : conserver le fichier existant jusqu’à la réussite de la conversion.'
+        else:
+            detail += '\nCette destination ne peut pas être remplacée en sécurité.'
+        detail += '\nIgnorer : passer au fichier suivant.'
+        box.setInformativeText(detail)
+        replace_button = box.addButton('Remplacer', QMessageBox.ButtonRole.DestructiveRole)
+        replace_button.setEnabled(can_replace)
+        rename_button = box.addButton('Renommer', QMessageBox.ButtonRole.AcceptRole)
+        skip_button = box.addButton('Ignorer', QMessageBox.ButtonRole.ActionRole)
+        cancel_button = box.addButton('Annuler', QMessageBox.ButtonRole.RejectRole)
+        apply_all = QCheckBox('Appliquer à tous les conflits de ce lot', box)
+        box.setCheckBox(apply_all)
+        box.setDefaultButton(rename_button)
+        box.setEscapeButton(cancel_button)
+        box.exec()
+        action = {
+            replace_button: 'replace', rename_button: 'rename', skip_button: 'skip',
+        }.get(box.clickedButton(), 'cancel')
+        return action, apply_all.isChecked()
+
+    def _confirm_output_targets(self):
+        """Demander tous les choix avant de lancer un seul worker."""
+        # Un dialogue modal traite les événements Qt : le rescan périodique
+        # ne doit pas modifier les lignes pendant la prise de décision.
+        self._syncing = True
+        try:
+            plan = resolve_output_conflicts(
+                self._destinations, self._canonical_destinations,
+                self.video_paths, self._ask_output_conflict,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            QMessageBox.warning(self, 'Destinations', str(exc))
+            return None
+        finally:
+            self._syncing = False
+        if plan is None:
+            return None
+        targets, replacements, ignored = plan
+        self._destination_overrides = {
+            path_identity(source): (path_identity(base), target)
+            for source, base, target in zip(self.video_paths, self._canonical_destinations, targets)
+            if path_identity(base) != path_identity(target)
+        }
+        self._set_planned_destinations(self._canonical_destinations)
+        if hasattr(self, '_sync_output_queue'):
+            self._sync_output_queue()
+        return targets, replacements, ignored
+
+    def _prepare_output_rows(self, targets, replacements, ignored):
+        for row, target in enumerate(targets):
+            if row in replacements or (row not in ignored and not Path(target).is_file()):
+                self.table.item(row, 6).setText('En attente')
+                self.table.cellWidget(row, 7).setValue(0)
+                for column in (8, 9, 10):
+                    self.table.item(row, column).setText('—')
+                if row in replacements:
+                    self.table.item(row, 4).setToolTip('Fichier précédent conservé jusqu’à la réussite de la conversion.')
+            elif row in ignored:
+                self.table.item(row, 6).setText('Ignoré')
+                self.table.cellWidget(row, 7).setValue(100)
+                for column in (8, 9, 10):
+                    self.table.item(row, column).setText('—')
+            self.table.item(row, 0).setToolTip(f'Destination prévue : {target}')
+        if targets:
+            self.batch_progress.setValue(round(sum(self.table.cellWidget(i, 7).value() for i in range(len(targets))) / len(targets)))
 
     def select_output_dir(self):
         previous = self.output_dir
@@ -1095,33 +1234,29 @@ class _ParallelUI(_CompactUI):
         except ValueError as exc:
             QMessageBox.warning(self, 'Paramètres incompatibles', str(exc))
             return
-        targets = plan_destinations(self.video_paths, self.source_roots, self.output_dir, settings.container, preserve_tree=self.preserve_tree_check.isChecked())
-        identities = {path_identity(source) for source in self.video_paths}
-        if any((path_identity(target) in identities for target in targets)):
-            QMessageBox.warning(self, 'Dossier de sortie', 'Une destination correspond à une vidéo source du lot. Choisis un autre dossier de sortie.')
+        if not self.video_paths:
             return
+        plan = self._confirm_output_targets()
+        if plan is None:
+            return
+        targets, replacements, ignored = plan
         self.batch_elapsed_label.setText('Temps écoulé du lot : 00:00:00')
         self.batch_eta_label.setText('Temps restant estimé du lot : —')
         self.batch_eta_seconds = None
         self.active_file_started_at = None
         self.active_file_index = None
-        for row in range(self.table.rowCount()):
-            target = Path(targets[row])
-            if not target.is_file():
-                self.table.item(row, 6).setText('En attente')
-                self.table.cellWidget(row, 7).setValue(0)
-                for column in (8, 9, 10):
-                    self.table.item(row, column).setText('—')
-            self.table.item(row, 0).setToolTip(f'Destination prévue : {target}')
-        # Les sorties existantes ne doivent pas perdre leurs statistiques
-        # lors du démarrage d'un nouveau lot.
-        if getattr(self, '_output_sync_ready', False):
-            self._sync_output_queue()
+        self._prepare_output_rows(targets, replacements, ignored)
         parallel = self.parallel_spin.value()
         if parallel == 1:
-            self.worker = ConversionWorker(self.video_paths, self.output_dir, self.ffmpeg_path, settings=settings, parent=self, targets=targets)
+            self.worker = ConversionWorker(
+                self.video_paths, self.output_dir, self.ffmpeg_path, settings=settings,
+                parent=self, targets=targets, replacements=replacements, ignored=ignored,
+            )
         else:
-            self.worker = ParallelBatchController(self.video_paths, self.output_dir, self.ffmpeg_path, settings, targets, max_parallel=parallel, parent=self)
+            self.worker = ParallelBatchController(
+                self.video_paths, self.output_dir, self.ffmpeg_path, settings, targets,
+                max_parallel=parallel, parent=self, replacements=replacements, ignored=ignored,
+            )
         self.worker.state_changed.connect(self.on_file_state)
         self.worker.progress_changed.connect(self.on_file_progress)
         self.worker.output_measured.connect(self.on_output_measured)
@@ -1493,7 +1628,7 @@ from PySide6.QtWidgets import (
 
 from config import ConversionSettings
 from converter import ConversionWorker, ParallelBatchController, probe_duration
-from file_utils import path_identity, plan_destinations, publish_without_overwrite
+from file_utils import path_identity, plan_destinations
 from metrics import format_duration, parse_out_time, parse_speed, estimate_remaining
 
 
@@ -1537,12 +1672,12 @@ def build_audio_command(ffmpeg, source, target, settings):
 class AudioWorker(ConversionWorker):
     """Même contrat de signaux/annulation que ConversionWorker, codec audio dédié."""
 
-    def __init__(self, sources, output_folder, ffmpeg_path, settings, targets, parent=None):
+    def __init__(self, sources, output_folder, ffmpeg_path, settings, targets, parent=None, **output_options):
         self.audio_settings = settings
         self.audio_settings.validate()
         super().__init__(
             sources, output_folder, ffmpeg_path,
-            settings=ConversionSettings(), targets=targets, parent=parent,
+            settings=ConversionSettings(), targets=targets, parent=parent, **output_options,
         )
 
     def run(self):
@@ -1558,14 +1693,9 @@ class AudioWorker(ConversionWorker):
             if self.cancel_event.is_set():
                 break
             source, target = Path(name), self.targets[index]
-            if target.exists():
+            if self._should_skip(index, target):
                 skipped += 1
-                self.state_changed.emit(index, "Déjà converti")
-                self.progress_changed.emit(index, 100)
-                try:
-                    self.output_measured.emit(index, target.stat().st_size, "Déjà converti")
-                except OSError:
-                    pass
+                self._emit_skipped(index, target)
                 continue
             if not source.is_file():
                 failed += 1
@@ -1593,6 +1723,10 @@ class AudioWorker(ConversionWorker):
             self.state_changed.emit(index, "Extraction en cours")
             self.progress_changed.emit(index, 0)
             try:
+                self._check_destination(index, target)
+                if self.cancel_event.is_set():
+                    self.state_changed.emit(index, "Annulé")
+                    break
                 command = build_audio_command(
                     self.ffmpeg_path, source, temporary, self.audio_settings
                 )
@@ -1605,6 +1739,8 @@ class AudioWorker(ConversionWorker):
                     self._process = process
                 started = time.monotonic()
                 self.timing_started.emit(index)
+                if self.cancel_event.is_set() and process.poll() is None:
+                    process.terminate()
 
                 def read_errors():
                     for line in process.stderr:
@@ -1652,7 +1788,7 @@ class AudioWorker(ConversionWorker):
                         f"{source.name} : {' | '.join(recent_errors[-4:]) or 'FFmpeg a échoué'}"
                     )
                     continue
-                if publish_without_overwrite(temporary, target):
+                if self._publish(index, temporary, target):
                     done += 1
                     label = "Terminé"
                 else:
@@ -1678,6 +1814,11 @@ class AudioWorker(ConversionWorker):
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait()
+                if reader and reader.is_alive():
+                    reader.join(timeout=2)
+                if process:
+                    process.stdout.close()
+                    process.stderr.close()
                 with self._process_lock:
                     self._process = None
                 try:
@@ -1691,51 +1832,12 @@ class AudioWorker(ConversionWorker):
 class AudioParallelController(ParallelBatchController):
     """Réutilise la gestion des slots et l'annulation de la V1.0."""
 
-    def _fill_slots(self):
-        if self._finished:
-            return
-        while (
-            not self._cancelled and len(self._active) < self.max_parallel
-            and self._next_index < len(self.sources)
-        ):
-            index = self._next_index
-            self._next_index += 1
-            worker = AudioWorker(
-                [self.sources[index]], self.output_folder, self.ffmpeg_path,
-                self.settings, [self.targets[index]], parent=self,
-            )
-            self._active[index] = worker
-            worker.state_changed.connect(
-                lambda _i, state, row=index: self.state_changed.emit(row, state)
-            )
-            worker.progress_changed.connect(
-                lambda _i, value, row=index: self.progress_changed.emit(row, value)
-            )
-            worker.timing_started.connect(
-                lambda _i, row=index: self.timing_started.emit(row)
-            )
-            worker.timing_updated.connect(
-                lambda _i, elapsed, remaining, speed, _batch, row=index:
-                self.timing_updated.emit(row, elapsed, remaining, speed, -1.0)
-            )
-            worker.timing_finished.connect(
-                lambda _i, elapsed, row=index: self.timing_finished.emit(row, elapsed)
-            )
-            worker.output_measured.connect(
-                lambda _i, size, state, row=index:
-                self.output_measured.emit(row, size, state)
-            )
-            worker.batch_finished.connect(
-                lambda done, skipped, failed, cancelled, errors, row=index:
-                self._results.__setitem__(row, (done, skipped, failed, errors))
-            )
-            worker.finished.connect(lambda row=index: self._worker_finished(row))
-            worker.finished.connect(worker.deleteLater)
-            worker.start()
-        if not self._active and (
-            self._cancelled or self._next_index >= len(self.sources)
-        ):
-            self._finish()
+    def _create_worker(self, index):
+        return AudioWorker(
+            [self.sources[index]], self.output_folder, self.ffmpeg_path,
+            self.settings, [self.targets[index]], parent=self,
+            **self._worker_output_options(index),
+        )
 
 
 class FFmpegGUI(VideoGUI):
@@ -1903,16 +2005,7 @@ class FFmpegGUI(VideoGUI):
             ))
         else:
             targets = ()
-        if targets != self._destinations:
-            # Pas de reset global : le contrôleur final recalcule les données
-            # ligne par ligne selon la destination et l'existence réelle.
-            self._destinations = targets
-        for row in range(self.table.rowCount()):
-            item = self.table.item(row, 11)
-            if item is not None:
-                target = str(targets[row]) if row < len(targets) else "—"
-                item.setText(target)
-                item.setToolTip(target)
+        self._set_planned_destinations(targets)
 
     def update_actions(self):
         super().update_actions()
@@ -1956,36 +2049,26 @@ class FFmpegGUI(VideoGUI):
         self.refresh_destinations()
         if not self.video_paths:
             return
-        targets = plan_destinations(
-            self.video_paths, self.source_roots, self.output_dir,
-            settings.container, preserve_tree=self.preserve_tree_check.isChecked(),
-        )
-        identities = {path_identity(source) for source in self.video_paths}
-        if any(path_identity(target) in identities for target in targets):
-            QMessageBox.warning(self, "Sortie", "Une destination correspond à une vidéo source.")
+        plan = self._confirm_output_targets()
+        if plan is None:
             return
+        targets, replacements, ignored = plan
         self.batch_elapsed_label.setText("Temps écoulé du lot : 00:00:00")
         self.batch_eta_label.setText("Temps restant estimé du lot : —")
         self.batch_eta_seconds = None
         self.active_file_started_at = None
         self.active_file_index = None
-        for row, target in enumerate(targets):
-            if not Path(target).is_file():
-                self.table.item(row, 6).setText("En attente")
-                self.table.cellWidget(row, 7).setValue(0)
-                for column in (8, 9, 10):
-                    self.table.item(row, column).setText("—")
-            self.table.item(row, 0).setToolTip(f"Destination prévue : {target}")
-        self._sync_output_queue()
+        self._prepare_output_rows(targets, replacements, ignored)
         parallel = self.parallel_spin.value()
         if parallel == 1:
             self.worker = AudioWorker(
                 self.video_paths, self.output_dir, resolved, settings, targets, parent=self,
+                replacements=replacements, ignored=ignored,
             )
         else:
             self.worker = AudioParallelController(
                 self.video_paths, self.output_dir, resolved, settings, targets,
-                max_parallel=parallel, parent=self,
+                max_parallel=parallel, parent=self, replacements=replacements, ignored=ignored,
             )
         for signal, handler in (
             (self.worker.state_changed, self.on_file_state),
@@ -2095,17 +2178,20 @@ class FFmpegGUI(VideoGUI):
                 size_item.setText(format_bytes(output_size))
                 original = source_item.data(Qt.ItemDataRole.UserRole + 1)
                 reduction_item.setText(format_reduction(reduction_percentage(original, output_size)))
-                if changed or state_item.text() not in ("Terminé", "Déjà converti"):
+                if changed or state_item.text() not in ("Terminé", "Déjà converti", "Ignoré", "Erreur", "Annulé"):
                     state_item.setText("Déjà converti")
-                size_item.setToolTip("Fichier de sortie présent sur le disque.")
-                if progress.value() != 100:
-                    progress.setValue(100)
+                if state_item.text() in ("Erreur", "Annulé"):
+                    size_item.setToolTip("La conversion n'a pas abouti ; le fichier de sortie précédent est toujours présent.")
+                else:
+                    size_item.setToolTip("Fichier de sortie présent sur le disque.")
+                    if progress.value() != 100:
+                        progress.setValue(100)
             else:
                 self.output_sizes.pop(row, None)
                 size_item.setText("—")
                 size_item.setToolTip("")
                 reduction_item.setText("—")
-                if changed or state_item.text() in ("Terminé", "Déjà converti"):
+                if changed or state_item.text() in ("Terminé", "Déjà converti", "Ignoré"):
                     state_item.setText("En attente")
                     for column in (8, 9, 10):
                         item = self.table.item(row, column)
