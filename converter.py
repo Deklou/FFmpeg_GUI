@@ -7,9 +7,9 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from PySide6.QtCore import QThread, Signal, QObject
+from PySide6.QtCore import QThread, Signal, QObject, Slot, Qt
 from config import ConversionSettings, build_command
-from file_utils import publish_without_overwrite
+from file_utils import publish_conversion, destination_is_source, replacement_signature
 from metrics import parse_speed, parse_out_time, estimate_remaining
 from target_size import locate_ffprobe, probe_size_target
 
@@ -45,15 +45,19 @@ class ConversionWorker(QThread):
     timing_started = Signal(int)
     timing_updated = Signal(int, float, float, float, float)
     timing_finished = Signal(int, float)
-    output_measured = Signal(int, int, str)
+    output_measured = Signal(int, object, str)
     batch_finished = Signal(int, int, int, bool, list)
 
-    def __init__(self, sources, output_folder, ffmpeg_path, settings=None, parent=None, targets=None):
+    def __init__(self, sources, output_folder, ffmpeg_path, settings=None, parent=None, targets=None,
+                 replacements=None, ignored=None, protected_sources=None):
         super().__init__(parent)
         self.sources = list(sources)
         self.targets = [Path(p) for p in targets] if targets is not None else [Path(output_folder) / (Path(p).stem + '.' + (settings.container if settings else 'mkv')) for p in sources]
         if len(self.targets) != len(self.sources):
             raise ValueError('Le nombre de destinations ne correspond pas aux sources.')
+        self.replacements = dict(replacements or {})
+        self.ignored = set(ignored or ())
+        self.protected_sources = list(protected_sources if protected_sources is not None else self.sources)
         self.output_folder = Path(output_folder)
         self.ffmpeg_path = str(ffmpeg_path)
         self.settings = settings if settings is not None else ConversionSettings()
@@ -156,6 +160,30 @@ class ConversionWorker(QThread):
             with self._process_lock:
                 self._process = None
 
+    def _should_skip(self, index, target):
+        return index in self.ignored or (
+            index not in self.replacements and os.path.lexists(target)
+        )
+
+    def _emit_skipped(self, index, target):
+        label = 'Ignoré' if index in self.ignored else 'Déjà converti'
+        if target.is_file():
+            try:
+                self.output_measured.emit(index, target.stat().st_size, label)
+            except OSError:
+                pass
+        self.state_changed.emit(index, label)
+        self.progress_changed.emit(index, 100)
+
+    def _check_destination(self, index, target):
+        if destination_is_source(target, self.protected_sources):
+            raise ValueError('La destination correspond à un fichier source.')
+        if index in self.replacements and replacement_signature(target) != self.replacements[index]:
+            raise ValueError('La sortie à remplacer a été modifiée ou supprimée depuis la confirmation.')
+
+    def _publish(self, index, temporary, target):
+        return publish_conversion(temporary, target, self.replacements.get(index), self.protected_sources)
+
     def run(self):
         done, skipped, failed = (0, 0, 0)
         errors = []
@@ -170,7 +198,7 @@ class ConversionWorker(QThread):
                 break
             source = Path(filename)
             target = self.targets[index]
-            if target.exists() or not source.is_file():
+            if self._should_skip(index, target) or not source.is_file():
                 durations[index] = 0.0
             else:
                 durations[index] = probe_duration(self.ffmpeg_path, source)
@@ -179,14 +207,9 @@ class ConversionWorker(QThread):
                 break
             source = Path(filename)
             target = self.targets[index]
-            if target.exists():
+            if self._should_skip(index, target):
                 skipped += 1
-                try:
-                    self.output_measured.emit(index, target.stat().st_size, 'Déjà converti')
-                except OSError:
-                    pass
-                self.state_changed.emit(index, 'Déjà converti')
-                self.progress_changed.emit(index, 100)
+                self._emit_skipped(index, target)
                 continue
             if not source.is_file():
                 failed += 1
@@ -208,6 +231,7 @@ class ConversionWorker(QThread):
             self.timing_started.emit(index)
             pass_directory = None
             try:
+                self._check_destination(index, target)
                 if size_mode:
                     duration, bitrate = probe_size_target(
                         self.ffmpeg_path, source, self.settings, self.cancel_event,
@@ -237,30 +261,19 @@ class ConversionWorker(QThread):
                     self._encode_pass(command, index, durations, started_at)
                 if self.cancel_event.is_set():
                     raise InterruptedError('Conversion annulée.')
-                if target.exists():
-                    skipped += 1
-                    try:
-                        self.output_measured.emit(index, target.stat().st_size, 'Déjà converti')
-                    except OSError:
-                        pass
-                    self.state_changed.emit(index, 'Déjà converti')
-                    self.progress_changed.emit(index, 100)
+                if self._publish(index, temporary, target):
+                    done += 1
+                    label = 'Terminé'
                 else:
-                    if publish_without_overwrite(temporary, target):
-                        done += 1
-                        self.state_changed.emit(index, 'Terminé')
-                        label = 'Terminé'
-                    else:
-                        # Une autre application a pu créer la sortie entre
-                        # le contrôle initial et la fin de l'encodage.
-                        skipped += 1
-                        self.state_changed.emit(index, 'Déjà converti')
-                        label = 'Déjà converti'
-                    try:
-                        self.output_measured.emit(index, target.stat().st_size, label)
-                    except OSError:
-                        pass
-                    self.progress_changed.emit(index, 100)
+                    # Une autre application a pu créer la sortie entre-temps.
+                    skipped += 1
+                    label = 'Déjà converti'
+                self.state_changed.emit(index, label)
+                try:
+                    self.output_measured.emit(index, target.stat().st_size, label)
+                except OSError:
+                    pass
+                self.progress_changed.emit(index, 100)
             except InterruptedError:
                 self.state_changed.emit(index, 'Annulé')
                 break
@@ -288,11 +301,12 @@ class ParallelBatchController(QObject):
     timing_started = Signal(int)
     timing_updated = Signal(int, float, float, float, float)
     timing_finished = Signal(int, float)
-    output_measured = Signal(int, int, str)
+    output_measured = Signal(int, object, str)
     batch_finished = Signal(int, int, int, bool, list)
     finished = Signal()
 
-    def __init__(self, sources, output_folder, ffmpeg_path, settings, targets, max_parallel=2, parent=None):
+    def __init__(self, sources, output_folder, ffmpeg_path, settings, targets, max_parallel=2, parent=None,
+                 replacements=None, ignored=None):
         super().__init__(parent)
         if len(sources) != len(targets):
             raise ValueError('Les sources et destinations doivent correspondre.')
@@ -300,6 +314,8 @@ class ParallelBatchController(QObject):
             raise ValueError('Le parallélisme doit être entre 1 et 4.')
         self.sources = list(sources)
         self.targets = list(targets)
+        self.replacements = dict(replacements or {})
+        self.ignored = set(ignored or ())
         self.output_folder = output_folder
         self.ffmpeg_path = ffmpeg_path
         self.settings = settings
@@ -317,29 +333,83 @@ class ParallelBatchController(QObject):
         self._started = True
         self._fill_slots()
 
+    def _worker_output_options(self, index):
+        return {
+            'replacements': {0: self.replacements[index]} if index in self.replacements else {},
+            'ignored': {0} if index in self.ignored else set(),
+            'protected_sources': self.sources,
+        }
+
+    def _create_worker(self, index):
+        return ConversionWorker(
+            [self.sources[index]], self.output_folder, self.ffmpeg_path,
+            settings=self.settings, targets=[self.targets[index]], parent=self,
+            **self._worker_output_options(index),
+        )
+
     def _fill_slots(self):
         if self._finished:
             return
-        while not self._cancelled and len(self._active) < self.max_parallel and (self._next_index < len(self.sources)):
+        while not self._cancelled and len(self._active) < self.max_parallel and self._next_index < len(self.sources):
             index = self._next_index
             self._next_index += 1
-            worker = ConversionWorker([self.sources[index]], self.output_folder, self.ffmpeg_path, settings=self.settings, targets=[self.targets[index]], parent=self)
+            worker = self._create_worker(index)
+            worker.batch_index = index
             self._active[index] = worker
-            worker.state_changed.connect(lambda _i, state, row=index: self.state_changed.emit(row, state))
-            worker.progress_changed.connect(lambda _i, percent, row=index: self.progress_changed.emit(row, percent))
-            worker.timing_started.connect(lambda _i, row=index: self.timing_started.emit(row))
-            worker.timing_updated.connect(lambda _i, elapsed, remaining, speed, _batch, row=index: self.timing_updated.emit(row, elapsed, remaining, speed, -1.0))
-            worker.timing_finished.connect(lambda _i, elapsed, row=index: self.timing_finished.emit(row, elapsed))
-            worker.output_measured.connect(lambda _i, size, status, row=index: self.output_measured.emit(row, size, status))
-            worker.batch_finished.connect(lambda done, skipped, failed, cancelled, errors, row=index: self._results.__setitem__(row, (done, skipped, failed, errors)))
-            worker.finished.connect(lambda row=index: self._worker_finished(row))
-            worker.finished.connect(worker.deleteLater)
+            # Des slots QObject explicitement en file d'attente garantissent
+            # que le contrôleur, ses slots et les nouveaux QThread restent
+            # dans le thread propriétaire, même si un fichier est ignoré immédiatement.
+            queued = Qt.ConnectionType.QueuedConnection
+            for signal, slot in (
+                (worker.state_changed, self._forward_state),
+                (worker.progress_changed, self._forward_progress),
+                (worker.timing_started, self._forward_start),
+                (worker.timing_updated, self._forward_timing),
+                (worker.timing_finished, self._forward_end),
+                (worker.output_measured, self._forward_output),
+                (worker.batch_finished, self._collect_result),
+                (worker.finished, self._worker_finished),
+            ):
+                signal.connect(slot, queued)
             worker.start()
         if not self._active and (self._cancelled or self._next_index >= len(self.sources)):
             self._finish()
 
-    def _worker_finished(self, index):
-        self._active.pop(index, None)
+    @Slot(int, str)
+    def _forward_state(self, _index, state):
+        self.state_changed.emit(self.sender().batch_index, state)
+
+    @Slot(int, int)
+    def _forward_progress(self, _index, percent):
+        self.progress_changed.emit(self.sender().batch_index, percent)
+
+    @Slot(int)
+    def _forward_start(self, _index):
+        self.timing_started.emit(self.sender().batch_index)
+
+    @Slot(int, float, float, float, float)
+    def _forward_timing(self, _index, elapsed, remaining, speed, _batch):
+        self.timing_updated.emit(self.sender().batch_index, elapsed, remaining, speed, -1.0)
+
+    @Slot(int, float)
+    def _forward_end(self, _index, elapsed):
+        self.timing_finished.emit(self.sender().batch_index, elapsed)
+
+    @Slot(int, object, str)
+    def _forward_output(self, _index, size, status):
+        self.output_measured.emit(self.sender().batch_index, size, status)
+
+    @Slot(int, int, int, bool, list)
+    def _collect_result(self, done, skipped, failed, cancelled, errors):
+        self._results[self.sender().batch_index] = (done, skipped, failed, errors)
+
+    @Slot()
+    def _worker_finished(self):
+        worker = self.sender()
+        self._active.pop(worker.batch_index, None)
+        # finished peut être émis juste avant la fin native du thread.
+        worker.wait()
+        worker.deleteLater()
         self._fill_slots()
 
     def request_cancel(self):
